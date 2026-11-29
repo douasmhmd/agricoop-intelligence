@@ -1,0 +1,3 @@
+oci_region     = "af-casablanca-1"
+compartment_id = "YOUR_COMPARTMENT_OCID"
+admin_ip_cidr  = "YOUR_PUBLIC_IP/32"
