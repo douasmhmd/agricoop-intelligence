@@ -1,0 +1,289 @@
+# AgriCoop Intelligence — production demo on one OCI VM (Ubuntu 24.04 ARM, 2 OCPU / 12 GB).
+# Runbook: docs/deploy-oci.md. Run through deploy.sh, which passes the secrets file:
+#
+#   docker compose --env-file /opt/agricoop/.env.prod -f deploy/oci/docker-compose.prod.yml ...
+#
+# Deployed: caddy (only public service: 80/443, automatic HTTPS), web, backoffice, api, qr,
+# keycloak (production mode, login theme baked in), postgres 16, mailpit (internal SMTP sink).
+# NOT deployed: outbox-relay, Redpanda and its console, the data plane (Python, Azure, ML).
+# The API writes its outbox rows to Postgres; without the relay they simply accumulate.
+#
+# Public URLs: https://shop.${DOMAIN} (storefront), https://app.${DOMAIN} (back office),
+# https://auth.${DOMAIN} (Keycloak). The SPAs proxy /api/v1 and /qr/v1 to the internal services.
+# Admin-only ports are bound to 127.0.0.1 on the VM (reach them with an SSH tunnel):
+#   Keycloak admin console 127.0.0.1:8080/admin · Mailpit UI 127.0.0.1:8025
+name: agricoop-prod
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: { max-size: '10m', max-file: '5' }
+
+# Same hardening as docker-compose.apps.yml: no privilege escalation, no Linux capabilities,
+# an init process for signal forwarding.
+x-hardened: &hardened
+  init: true
+  security_opt: ['no-new-privileges:true']
+  cap_drop: ['ALL']
+  restart: unless-stopped
+
+x-node-service: &node-service
+  <<: [*hardened, *logging]
+  # The images contain only built JavaScript: the root file system stays read-only.
+  read_only: true
+  tmpfs: ['/tmp']
+  depends_on:
+    postgres:
+      condition: service_healthy
+    keycloak:
+      condition: service_healthy
+
+x-spa: &spa
+  <<: [*hardened, *logging]
+  # nginx renders its config from the template at start: only /tmp and conf.d are writable
+  # (conf.d owned by the image's nginx user, uid 101, which the entrypoint runs as).
+  read_only: true
+  tmpfs: ['/tmp', '/etc/nginx/conf.d:uid=101,gid=101,mode=0755']
+  healthcheck:
+    test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/healthz']
+    interval: 15s
+    timeout: 3s
+    retries: 6
+  depends_on:
+    api:
+      condition: service_healthy
+    qr:
+      condition: service_healthy
+  deploy:
+    resources:
+      limits: { cpus: '0.5', memory: 128M }
+
+services:
+  caddy:
+    <<: [*hardened, *logging]
+    image: caddy:2.10-alpine
+    # Binding 80/443 needs this one capability (everything else stays dropped).
+    cap_add: ['NET_BIND_SERVICE']
+    read_only: true
+    tmpfs: ['/tmp']
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in the env file}
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:2019/config/']
+      interval: 15s
+      timeout: 3s
+      retries: 6
+    depends_on:
+      web:
+        condition: service_healthy
+      backoffice:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+
+  postgres:
+    <<: *logging
+    image: postgres:16
+    restart: unless-stopped
+    # The entrypoint starts as root and drops to the postgres user (needs its default capabilities).
+    security_opt: ['no-new-privileges:true']
+    environment:
+      POSTGRES_USER: agricoop
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the env file}
+      POSTGRES_DB: agricoop
+      # Read by postgres-init/00-keycloak-db.sh (first start only).
+      KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?set KEYCLOAK_DB_PASSWORD in the env file}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # First start only (empty volume): Keycloak's database, then the business schema as it is.
+      - ./postgres-init/00-keycloak-db.sh:/docker-entrypoint-initdb.d/00-keycloak-db.sh:ro
+      - ../../contracts/db/schema.sql:/docker-entrypoint-initdb.d/10_schema.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U agricoop -d agricoop']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 1536M }
+
+  # Demo data (COOP02 catalogue, lots, QR token DemoToken1234567890Abc). Idempotent; deploy.sh runs
+  # it with `run --rm` after Postgres is up. Profile "tools": `up` never starts it on its own.
+  db-seed:
+    <<: *logging
+    image: postgres:16
+    profiles: ['tools']
+    environment:
+      PGHOST: postgres
+      PGUSER: agricoop
+      PGDATABASE: agricoop
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the env file}
+    volumes:
+      - ../../apps/dev/seed:/seed:ro
+    entrypoint:
+      - sh
+      - -c
+      - 'for f in /seed/*.sql; do psql -v ON_ERROR_STOP=1 -q -f "$$f" || exit 1; done'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  keycloak:
+    <<: [*hardened, *logging]
+    build:
+      context: ../..
+      dockerfile: deploy/oci/keycloak.Dockerfile
+    image: agricoop/keycloak:${IMAGE_TAG:-prod}
+    # Optimized production image (kc.sh build ran in the Dockerfile). --import-realm creates the
+    # realm on the first start only; later starts keep the realm as it is in the database.
+    command: ['start', '--optimized', '--import-realm']
+    environment:
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?set KEYCLOAK_DB_PASSWORD in the env file}
+      # Browser-facing URL (tokens carry it as issuer). Behind Caddy: plain HTTP inside, the
+      # scheme and host come from X-Forwarded-* headers.
+      KC_HOSTNAME: https://auth.${DOMAIN:?set DOMAIN in the env file}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: 'true'
+      # The admin console is blocked on the public hostname (Caddyfile): use an SSH tunnel.
+      KC_HOSTNAME_ADMIN: http://127.0.0.1:8080
+      KC_HTTP_ENABLED: 'true'
+      KC_PROXY_HEADERS: xforwarded
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:?set KC_ADMIN_PASSWORD in the env file}
+      KC_LOG_LEVEL: info
+      # Heap sized from the container limit below.
+      JAVA_OPTS_KC_HEAP: -XX:InitialRAMPercentage=25 -XX:MaxRAMPercentage=65
+      # Substituted into the realm at import time (deploy/oci/generated/realm-agricoop.json).
+      KC_DEMO_PASSWORD: ${KC_DEMO_PASSWORD:?set KC_DEMO_PASSWORD in the env file}
+      KC_PROVISIONER_SECRET: ${KC_PROVISIONER_SECRET:?set KC_PROVISIONER_SECRET in the env file}
+      KC_API_CLIENT_SECRET: ${KC_API_CLIENT_SECRET:?set KC_API_CLIENT_SECRET in the env file}
+    ports:
+      - '127.0.0.1:8080:8080'
+    volumes:
+      # Rendered by deploy.sh from apps/keycloak/realm-agricoop.json (public URLs, no dev client).
+      - ./generated/realm-agricoop.json:/opt/keycloak/data/import/realm-agricoop.json:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"UP"' <&3
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: '1.5', memory: 1536M }
+
+  mailpit:
+    <<: [*hardened, *logging]
+    image: axllent/mailpit:v1.33.1
+    environment:
+      MP_MAX_MESSAGES: 1000
+    ports:
+      - '127.0.0.1:8025:8025'
+    deploy:
+      resources:
+        limits: { cpus: '0.25', memory: 128M }
+
+  api:
+    <<: *node-service
+    build:
+      context: ../..
+      dockerfile: apps/docker/node-service.Dockerfile
+      args: { APP: api }
+    image: agricoop/api:${IMAGE_TAG:-prod}
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgres://agricoop:${POSTGRES_PASSWORD}@postgres:5432/agricoop
+      CORS_ORIGINS: https://shop.${DOMAIN},https://app.${DOMAIN}
+      LOG_LEVEL: info
+      # Tokens carry the public issuer; keys are fetched on the internal hostname.
+      OIDC_ISSUER: https://auth.${DOMAIN}/realms/agricoop
+      OIDC_JWKS_URL: http://keycloak:8080/realms/agricoop/protocol/openid-connect/certs
+      SMTP_URL: smtp://mailpit:1025
+      PAYMENT_MOCK_SECRET: ${PAYMENT_MOCK_SECRET:?set PAYMENT_MOCK_SECRET in the env file}
+      KEYCLOAK_ADMIN_URL: http://keycloak:8080
+      KC_PROVISIONER_SECRET: ${KC_PROVISIONER_SECRET:?set KC_PROVISIONER_SECRET in the env file}
+      # ANALYTICS_DATABASE_URL is left unset: the gold layer is not built on this VM, so the
+      # back-office analytics pages answer "unavailable" (docs/deploy-oci.md explains how to add it).
+      # Power BI stays in demo mode (POWERBI_* unset).
+    healthcheck: &node-health
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3000/health/ready']
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 768M }
+
+  qr:
+    <<: *node-service
+    build:
+      context: ../..
+      dockerfile: apps/docker/node-service.Dockerfile
+      args: { APP: qr }
+    image: agricoop/qr:${IMAGE_TAG:-prod}
+    environment:
+      PORT: 3001
+      DATABASE_URL: postgres://agricoop:${POSTGRES_PASSWORD}@postgres:5432/agricoop
+      CORS_ORIGINS: https://shop.${DOMAIN},https://app.${DOMAIN}
+      LOG_LEVEL: info
+      OIDC_ISSUER: https://auth.${DOMAIN}/realms/agricoop
+      OIDC_JWKS_URL: http://keycloak:8080/realms/agricoop/protocol/openid-connect/certs
+      # Encoded in printed labels: ${WEB_PUBLIC_URL}/v/<token>
+      WEB_PUBLIC_URL: https://shop.${DOMAIN}
+      QR_VERIFY_RATE_PER_MIN: 30
+    healthcheck:
+      <<: *node-health
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3001/health/ready']
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 512M }
+
+  web:
+    <<: *spa
+    build:
+      context: ../..
+      dockerfile: apps/docker/spa.Dockerfile
+      args: { APP: web }
+    image: agricoop/web:${IMAGE_TAG:-prod}
+    environment:
+      # Also feeds the CSP (connect-src / frame-src) of nginx-spa.conf.template.
+      OIDC_AUTHORITY: https://auth.${DOMAIN}/realms/agricoop
+
+  backoffice:
+    <<: *spa
+    build:
+      context: ../..
+      dockerfile: apps/docker/spa.Dockerfile
+      args: { APP: backoffice }
+    image: agricoop/backoffice:${IMAGE_TAG:-prod}
+    environment:
+      OIDC_AUTHORITY: https://auth.${DOMAIN}/realms/agricoop
+      # Embedded Power BI reports (demo mode here; kept so the CSP matches a configured setup).
+      CSP_EXTRA_FRAME_SRC: https://app.powerbi.com
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
