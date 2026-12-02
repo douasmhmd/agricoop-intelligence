@@ -45,9 +45,13 @@ def client_gold():
     sas = os.getenv("AGRICOOP_GOLD_SAS")
     if not sas:
         sys.exit("AGRICOOP_GOLD_SAS manquant : crée un jeton SAS en lecture seule sur le container gold.")
+    sas = sas.strip().lstrip("?")
+    if "sig=" not in sas or "sp=" not in sas:
+        sys.exit("AGRICOOP_GOLD_SAS ne ressemble pas à un jeton SAS (il doit contenir sp= et sig=). "
+                 "Copie le champ « Blob SAS token » du portail Azure.")
     from azure.storage.filedatalake import DataLakeServiceClient
 
-    service = DataLakeServiceClient(f"https://{COMPTE}.dfs.core.windows.net", credential=sas.lstrip("?"))
+    service = DataLakeServiceClient(f"https://{COMPTE}.dfs.core.windows.net", credential=sas)
     return service.get_file_system_client(CONTAINER)
 
 
