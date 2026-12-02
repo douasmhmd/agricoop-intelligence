@@ -61,3 +61,7 @@ apps/e2e/.auth/
 data/ml/mlflow.db
 data/ml/mlruns/
 data/lake/
+
+# Dumps et exports locaux
+*.dump
+*.pbix.pbix
