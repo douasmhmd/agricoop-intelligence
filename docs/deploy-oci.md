@@ -1,0 +1,239 @@
+# Deploying the demo to Oracle Cloud (OCI)
+
+One Ubuntu 24.04 ARM VM (`VM.Standard.A1.Flex`, 2 OCPU / 12 GB, Always Free eligible) in the
+region closest to Morocco (Madrid), running the operational plane with Docker Compose behind
+Caddy (automatic HTTPS).
+
+| URL                     | What                                |
+| ----------------------- | ----------------------------------- |
+| `https://shop.<DOMAIN>` | Storefront (`apps/web`)             |
+| `https://app.<DOMAIN>`  | Back office (`apps/backoffice`)     |
+| `https://auth.<DOMAIN>` | Keycloak sign-in (theme `agricoop`) |
+
+Without a domain, `DOMAIN` is `<public IP with dashes>.sslip.io` (e.g. `141-147-10-20.sslip.io`):
+sslip.io resolves those names to the IP, so Let's Encrypt works with no DNS setup.
+
+## What is deployed, what is not
+
+| Deployed                                                                      | Not deployed                                     |
+| ----------------------------------------------------------------------------- | ------------------------------------------------ |
+| `caddy` (only public service: 80/443)                                         | `outbox-relay`, Redpanda, Redpanda Console       |
+| `web`, `backoffice` (nginx images; proxy `/api/v1`, `/qr/v1` to the services) | Python pseudonymiser, data pipelines             |
+| `api`, `qr` (NestJS; internal only)                                           | Azure, Databricks, ML, `infra/terraform/azure`   |
+| `keycloak` 26.8 (`start --optimized`, theme baked in, own database)           | Helm / OKE                                       |
+| `postgres` 16 (`contracts/db/schema.sql` + `apps/dev/seed`)                   | Gold analytics layer (see "Optional: analytics") |
+| `mailpit` (internal SMTP sink: e-mails are caught, never delivered)           | Power BI (stays in demo mode)                    |
+
+- The API and QR service do not use Kafka: the API writes its events to the `outbox` table and,
+  without the relay, the rows simply accumulate there (nothing else changes).
+- The back-office analytics pages say the analytics are unavailable (`ANALYTICS_DATABASE_URL`
+  unset): the gold views read COOP01's data from the data plane's seed dump, which is not loaded.
+- Only Caddy listens publicly. Postgres, the API, the QR service and Mailpit's SMTP are on the
+  internal Docker network; Keycloak's admin console (`127.0.0.1:8080`) and Mailpit's UI
+  (`127.0.0.1:8025`) are reachable through an SSH tunnel only. `/admin` on `auth.<DOMAIN>` is
+  blocked.
+
+## Files
+
+| File                                 | Role                                                                               |
+| ------------------------------------ | ---------------------------------------------------------------------------------- |
+| `infra/terraform/oci/`               | VCN, public subnet, NSG (22 from your IP, 80/443 public), VM + cloud-init (Docker) |
+| `deploy/oci/docker-compose.prod.yml` | The stack (hardening, health checks, memory limits, log rotation)                  |
+| `deploy/oci/Caddyfile`               | Reverse proxy and certificates                                                     |
+| `deploy/oci/keycloak.Dockerfile`     | Keycloak production image with the login theme (built with Maven inside Docker)    |
+| `deploy/oci/render-realm.py`         | Production realm from the dev realm: public URLs, no `agricoop-dev-cli`            |
+| `deploy/oci/postgres-init/`          | Keycloak's role and database (first Postgres start)                                |
+| `deploy/oci/.env.prod.example`       | Settings (placeholders). The real file: `/opt/agricoop/.env.prod` on the VM        |
+| `deploy/oci/ship.sh`                 | From your machine: send the committed code to the VM, then deploy                  |
+| `deploy/oci/deploy.sh`               | On the VM: secrets (first run), realm, build, seed, `up -d --wait`                 |
+| `deploy/oci/setup-host.sh`           | On the VM, once: open 80/443 in the host firewall, backup cron                     |
+| `deploy/oci/backup.sh`               | `pg_dump` of both databases, 7 days kept                                           |
+
+Images are **built on the VM** (no registry): the four app images and Keycloak build one after
+another in a few minutes on 2 OCPUs / 12 GB, and no registry credentials or CI changes are
+needed. Moving to images built by GitHub Actions and pushed to GHCR is the next step if builds
+get slow (the Dockerfiles are already multi-arch).
+
+## 1. Create the VM (Terraform)
+
+Prerequisites on your machine: Terraform ≥ 1.6, an OCI API key in `~/.oci/config` (profile
+`DEFAULT`), and an SSH key pair at `~/.oci/agricoop_ssh` / `~/.oci/agricoop_ssh.pub`
+(`compute.tf` reads the public key from there):
+
+```sh
+ssh-keygen -t ed25519 -f ~/.oci/agricoop_ssh -C agricoop
+```
+
+Create `infra/terraform/oci/terraform.tfvars` (git-ignored, never commit it):
+
+```hcl
+oci_region     = "eu-madrid-1"          # the identifier of your region (OCI console → Regions)
+compartment_id = "ocid1.compartment.oc1..xxxx"
+admin_ip_cidr  = "203.0.113.7/32"       # your current public IP: SSH is only open to it
+```
+
+```sh
+terraform -chdir=infra/terraform/oci init
+terraform -chdir=infra/terraform/oci plan -out agricoop.tfplan
+terraform -chdir=infra/terraform/oci apply agricoop.tfplan
+terraform -chdir=infra/terraform/oci output instance_public_ip
+```
+
+- **Always Free** A1 instances can only be created in the tenancy's **home region**.
+- `Out of host capacity` is common for A1 in busy regions: run `apply` again later.
+- cloud-init installs Docker; wait about 3 minutes after `apply` before the first deploy.
+- If your public IP changes, SSH is refused: update `admin_ip_cidr` and `apply` again.
+
+## 2. First deploy
+
+From the repository root on your machine (Git Bash on Windows), on a clean commit:
+
+```sh
+SSH_KEY=~/.oci/agricoop_ssh deploy/oci/ship.sh ubuntu@<PUBLIC_IP>
+ssh -i ~/.oci/agricoop_ssh ubuntu@<PUBLIC_IP> 'sudo bash /opt/agricoop/app/deploy/oci/setup-host.sh'
+```
+
+`ship.sh` streams the commit (`git archive`, without `data/`) to `/opt/agricoop/app` and runs
+`deploy.sh`, which on the first run:
+
+1. creates `/opt/agricoop/.env.prod` (mode 600) with random secrets and
+   `DOMAIN=<ip-with-dashes>.sslip.io` (pass `DOMAIN=example.ma` to `ship.sh` for your own domain,
+   after creating A records `shop`, `app`, `auth` → the VM's IP);
+2. renders the production realm into `deploy/oci/generated/`;
+3. builds `api`, `qr`, `web`, `backoffice`, `keycloak` (one at a time);
+4. starts Postgres (schema on the empty volume), runs the demo seed, starts everything and waits
+   until every service is healthy.
+
+Caddy then obtains the certificates (a few seconds after port 80/443 are reachable).
+
+Demo users (`client.demo`, `manager.coop02`, `manager.coop01`, `revendeur.demo`, `admin.saas`)
+share one password, generated on the VM:
+
+```sh
+ssh -i ~/.oci/agricoop_ssh ubuntu@<PUBLIC_IP> 'grep ^KC_DEMO_PASSWORD /opt/agricoop/.env.prod'
+```
+
+### Checks
+
+```sh
+# On the VM: service health (internal endpoints)
+cd /opt/agricoop/app/deploy/oci
+c() { docker compose --env-file /opt/agricoop/.env.prod -f docker-compose.prod.yml "$@"; }
+c ps
+c exec api wget -qO- http://127.0.0.1:3000/health/ready
+c exec qr  wget -qO- http://127.0.0.1:3001/health/ready
+# From anywhere
+curl -fsS https://shop.<DOMAIN>/healthz https://app.<DOMAIN>/healthz
+```
+
+End-to-end (from your machine; creates an order, a product and a lot in COOP02):
+
+```sh
+E2E_WEB_URL=https://shop.<DOMAIN> E2E_BACKOFFICE_URL=https://app.<DOMAIN> \
+KC_DEMO_PASSWORD='<from the VM>' pnpm --filter @agricoop/e2e e2e
+```
+
+## 3. Update
+
+Commit, then run `ship.sh` again. Images are tagged with the commit (`agricoop/api:<sha>`);
+`/opt/agricoop/deployments.log` lists what was deployed when. The database, the secrets file and
+the certificates are kept.
+
+## 4. Rollback
+
+Previous images stay on the VM. Restart on them without rebuilding:
+
+```sh
+docker images agricoop/api              # tags = deployed commits
+bash /opt/agricoop/app/deploy/oci/deploy.sh --rollback <sha>
+```
+
+Or check the old commit out locally and `ship.sh` it (full rebuild, mostly cached). The database
+schema is `contracts/db/schema.sql` and never migrates, so rolling back the code is safe for the
+data. Free disk space from time to time: `docker image prune -a --filter "until=336h"`.
+
+## 5. Logs
+
+```sh
+c logs -f --tail 100 api        # also qr, web, backoffice, keycloak, caddy, postgres
+```
+
+Logs rotate at 10 MB × 5 files per container. Neither Caddy nor nginx logs client IP addresses
+(Law 09-08); the services log no personal data.
+
+## 6. Admin consoles (SSH tunnel)
+
+```sh
+ssh -i ~/.oci/agricoop_ssh -L 8080:127.0.0.1:8080 -L 8025:127.0.0.1:8025 ubuntu@<PUBLIC_IP>
+```
+
+- Keycloak: <http://127.0.0.1:8080/admin> — user `admin`, password `KC_ADMIN_PASSWORD`.
+- Mailpit (every e-mail the API and Keycloak send): <http://127.0.0.1:8025>.
+
+## 7. Backup and restore
+
+`setup-host.sh` installs a daily backup at 03:15 (VM time, Africa/Casablanca):
+`/opt/agricoop/backups/<UTC stamp>-agricoop.dump` and `-keycloak.dump`, 7 days kept, log in
+`backup.log`. Run one now with `bash /opt/agricoop/app/deploy/oci/backup.sh`. Copy them off the VM
+if they matter: `scp -i ~/.oci/agricoop_ssh 'ubuntu@<IP>:/opt/agricoop/backups/*.dump' .`
+
+Restore (stops the services that write, restores, restarts):
+
+```sh
+cd /opt/agricoop/app/deploy/oci
+c stop api qr keycloak
+c exec -T postgres pg_restore -U agricoop -d agricoop --clean --if-exists < /opt/agricoop/backups/<stamp>-agricoop.dump
+c exec -T postgres pg_restore -U agricoop -d keycloak --clean --if-exists < /opt/agricoop/backups/<stamp>-keycloak.dump
+c up -d --wait
+```
+
+## 8. Rotate secrets
+
+Edit `/opt/agricoop/.env.prod` on the VM, then apply as below. `c up -d` recreates the containers
+whose settings changed.
+
+| Secret                  | How                                                                                                             |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `POSTGRES_PASSWORD`     | `c exec postgres psql -U agricoop -c "ALTER USER agricoop PASSWORD '<new>'"`, edit the file, `c up -d`          |
+| `KEYCLOAK_DB_PASSWORD`  | `c exec postgres psql -U agricoop -c "ALTER ROLE keycloak PASSWORD '<new>'"`, edit the file, `c up -d keycloak` |
+| `KC_PROVISIONER_SECRET` | Admin console → Clients → `agricoop-provisioner` → Credentials → Regenerate; put it in the file; `c up -d api`  |
+| `KC_API_CLIENT_SECRET`  | Same for `agricoop-api` (no service uses it today); keep the file in sync                                       |
+| `KC_ADMIN_PASSWORD`     | Only used on Keycloak's first start: change it in the admin console (master realm → Users → admin)              |
+| `KC_DEMO_PASSWORD`      | Only used at the realm import: reset each demo user's password in the admin console, update the file            |
+| `PAYMENT_MOCK_SECRET`   | Edit the file, `c up -d api` (payments in progress at that moment fail their signature check)                   |
+
+## 9. Changing the domain or the realm
+
+`--import-realm` only creates the realm on Keycloak's first start; later deploys keep the realm
+in the database (users who registered are kept). After changing `DOMAIN` in the env file and
+re-running `deploy.sh`, update the URLs of `agricoop-web` and `agricoop-backoffice` (Valid
+redirect URIs, Web origins, Valid post logout redirect URIs) in the admin console. To start the
+realm over instead (loses registered users), delete it in the admin console and restart Keycloak.
+
+Self-registration stays open as in the dev realm, but the verification e-mail ends up in Mailpit:
+new accounts cannot finish signing up. Use the demo users, or add a real SMTP server to the realm.
+
+## Optional: analytics (gold layer)
+
+Not enabled: the gold views (`data/bi/`) read COOP01's history from the data plane's seed dump.
+To enable it, restore that dump into the VM's Postgres (`pg_restore`, as in `scripts/restore-seed.mjs`),
+run `data/bi/01..04` (which creates `analytics_reader`; set its password to
+`ANALYTICS_READER_PASSWORD`), then add
+`ANALYTICS_DATABASE_URL: postgres://analytics_reader:${ANALYTICS_READER_PASSWORD}@postgres:5432/agricoop`
+to the `api` service and `c up -d api`.
+
+## Resources
+
+Memory limits (of 12 GB): Postgres 1.5 GB, Keycloak 1.5 GB (heap ≤ 65 %), API 768 MB, QR 512 MB,
+Caddy 256 MB, nginx ×2 and Mailpit 128 MB each: about 5 GB, the rest for builds and the page cache.
+
+## Troubleshooting
+
+- **No certificate / site unreachable:** port 80 must reach Caddy for Let's Encrypt. Check the
+  NSG (Terraform) and the host firewall (`sudo iptables -L INPUT -n --line-numbers`: the 80/443
+  ACCEPT lines must come before the REJECT; re-run `setup-host.sh`). `c logs caddy` shows ACME errors.
+- **"Invalid parameter: redirect_uri" on sign-in:** the realm's client URLs do not match the
+  domain (see "Changing the domain").
+- **API 401 on every call:** `OIDC_ISSUER` must equal the token issuer, `https://auth.<DOMAIN>/realms/agricoop`.
+- **Keycloak restarts in a loop:** `c logs keycloak`; usually the database password
+  (`KEYCLOAK_DB_PASSWORD` only applies when the Postgres volume is created).
