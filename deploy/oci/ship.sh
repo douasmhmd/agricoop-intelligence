@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run on YOUR machine (Git Bash, macOS, Linux): sends the committed code to the VM and deploys.
+# Run on YOUR machine (Git Bash, macOS, Linux): sends the committed code to the VM, prepares the
+# host (setup-host.sh, idempotent) and deploys (deploy.sh).
 #
 #   deploy/oci/ship.sh ubuntu@<public IP>
 #   SSH_KEY=~/.oci/agricoop_ssh deploy/oci/ship.sh ubuntu@141.147.10.20
@@ -28,9 +29,13 @@ fi
 echo "==> Sending $revision to $TARGET:$APP_DIR"
 git archive --format=tar HEAD -- . ':(exclude)data' |
   "${ssh_cmd[@]}" "$TARGET" "set -e
+    cloud-init status --wait >/dev/null 2>&1 || true   # creates /opt/agricoop on a new VM
     rm -rf '$APP_DIR.new' && mkdir -p '$APP_DIR.new'
     tar -x -C '$APP_DIR.new'
     rm -rf '$APP_DIR' && mv '$APP_DIR.new' '$APP_DIR'"
+
+echo "==> Host setup on $TARGET (firewall, backups, swap; waits for cloud-init's Docker)"
+"${ssh_cmd[@]}" "$TARGET" "sudo bash '$APP_DIR/deploy/oci/setup-host.sh'"
 
 echo "==> Deploying on $TARGET"
 # DOMAIN only matters on the first deploy (afterwards it is read from the VM's env file).

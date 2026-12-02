@@ -80,8 +80,21 @@ terraform -chdir=infra/terraform/oci output instance_public_ip
 ```
 
 - **Always Free** A1 instances can only be created in the tenancy's **home region**.
-- `Out of host capacity` is common for A1 in busy regions: run `apply` again later.
-- cloud-init installs Docker; wait about 3 minutes after `apply` before the first deploy.
+- `Out of host capacity` is common for A1 in busy regions: run `apply` again later, or ask for a
+  smaller shape with a local, uncommitted override file next to `compute.tf` (the stack runs on
+  1 OCPU / 6 GB too; `setup-host.sh` adds 4 GB of swap for the builds):
+
+  ```hcl
+  # infra/terraform/oci/compute_override.tf (keep it out of git: .git/info/exclude)
+  resource "oci_core_instance" "app" {
+    shape_config {
+      ocpus         = 1
+      memory_in_gbs = 6
+    }
+  }
+  ```
+
+- cloud-init installs Docker; `ship.sh` waits for it, so you can deploy right after `apply`.
 - If your public IP changes, SSH is refused: update `admin_ip_cidr` and `apply` again.
 
 ## 2. First deploy
@@ -90,11 +103,11 @@ From the repository root on your machine (Git Bash on Windows), on a clean commi
 
 ```sh
 SSH_KEY=~/.oci/agricoop_ssh deploy/oci/ship.sh ubuntu@<PUBLIC_IP>
-ssh -i ~/.oci/agricoop_ssh ubuntu@<PUBLIC_IP> 'sudo bash /opt/agricoop/app/deploy/oci/setup-host.sh'
 ```
 
-`ship.sh` streams the commit (`git archive`, without `data/`) to `/opt/agricoop/app` and runs
-`deploy.sh`, which on the first run:
+`ship.sh` streams the commit (`git archive`, without `data/`) to `/opt/agricoop/app`, runs
+`setup-host.sh` with sudo (idempotent: opens 80/443 in the host firewall, installs the backup
+cron, adds 4 GB of swap) and then `deploy.sh`, which on the first run:
 
 1. creates `/opt/agricoop/.env.prod` (mode 600) with random secrets and
    `DOMAIN=<ip-with-dashes>.sslip.io` (pass `DOMAIN=example.ma` to `ship.sh` for your own domain,
@@ -224,8 +237,10 @@ to the `api` service and `c up -d api`.
 
 ## Resources
 
-Memory limits (of 12 GB): Postgres 1.5 GB, Keycloak 1.5 GB (heap ≤ 65 %), API 768 MB, QR 512 MB,
-Caddy 256 MB, nginx ×2 and Mailpit 128 MB each: about 5 GB, the rest for builds and the page cache.
+Memory limits (caps, not reservations): Postgres 1.5 GB, Keycloak 1.5 GB (heap ≤ 65 %), API
+768 MB, QR 512 MB, Caddy 256 MB, nginx ×2 and Mailpit 128 MB each, about 5 GB in total. At rest
+the stack uses far less (Keycloak ~0.6 GB, the rest a few hundred MB), so it also runs on the
+1 OCPU / 6 GB shape; the 4 GB swap file covers image builds during updates.
 
 ## Troubleshooting
 

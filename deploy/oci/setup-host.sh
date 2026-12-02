@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# One-time host setup, on the VM, after the first ship.sh (idempotent, safe to run again):
-#
-#   sudo bash /opt/agricoop/app/deploy/oci/setup-host.sh
+# Host setup on the VM. Idempotent: ship.sh runs it before every deploy (or by hand:
+#   sudo bash /opt/agricoop/app/deploy/oci/setup-host.sh).
 #
 # 1. Opens 80/443 in the host firewall. OCI's Ubuntu images ship iptables rules that REJECT
 #    everything but SSH, even when the network security group allows 80/443. The rules are added
 #    to /etc/iptables/rules.v4 (restored at boot by netfilter-persistent) and applied now.
 #    Only these lines are added: `netfilter-persistent save` would also freeze Docker's own rules.
 # 2. Daily database backup at 03:15 (VM time zone: Africa/Casablanca), 7 days kept.
+# 3. A 4 GB swap file: image builds during an update run next to the services (matters on the
+#    smaller 1 OCPU / 6 GB shape).
 set -euo pipefail
 
 [ "$(id -u)" -eq 0 ] || { echo 'run with sudo' >&2; exit 1; }
@@ -51,3 +52,11 @@ SHELL=/bin/bash
 EOF
 chmod 644 /etc/cron.d/agricoop-backup
 echo 'Backups: daily at 03:15 into /opt/agricoop/backups (cron.d/agricoop-backup).'
+
+# Swap
+if ! swapon --show=NAME --noheadings | grep -qx /swapfile; then
+  [ -f /swapfile ] || { fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null; }
+  swapon /swapfile
+fi
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
+echo "Swap: $(swapon --show=SIZE --noheadings | head -1) on /swapfile."
