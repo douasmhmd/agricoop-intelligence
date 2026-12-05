@@ -62,6 +62,6 @@ data/ml/mlflow.db
 data/ml/mlruns/
 data/lake/
 
-# Production deploy (deploy/oci): rendered realm and a local secrets file, never committed
-deploy/oci/generated/
-deploy/oci/.env.prod
+# Production deploy (deploy/vm): rendered realm and a local secrets file, never committed
+deploy/vm/generated/
+deploy/vm/.env.prod

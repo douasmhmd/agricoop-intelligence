@@ -2,9 +2,9 @@
 # Run on YOUR machine (Git Bash, macOS, Linux): sends the committed code to the VM, prepares the
 # host (setup-host.sh, idempotent) and deploys (deploy.sh).
 #
-#   deploy/oci/ship.sh ubuntu@<public IP>
-#   SSH_KEY=~/.oci/agricoop_ssh deploy/oci/ship.sh ubuntu@141.147.10.20
-#   DOMAIN=example.ma deploy/oci/ship.sh ubuntu@<ip>        # own domain (first deploy only)
+#   deploy/vm/ship.sh ubuntu@<public IP>
+#   SSH_KEY=~/.ssh/agricoop_ssh deploy/vm/ship.sh ubuntu@34.175.10.20
+#   DOMAIN=example.ma deploy/vm/ship.sh ubuntu@<ip>        # own domain (first deploy only)
 #
 # The repository is private: instead of giving the VM GitHub credentials, the exact commit is
 # streamed over SSH (`git archive HEAD`, without data/). Uncommitted changes are NOT shipped.
@@ -35,8 +35,8 @@ git archive --format=tar HEAD -- . ':(exclude)data' |
     rm -rf '$APP_DIR' && mv '$APP_DIR.new' '$APP_DIR'"
 
 echo "==> Host setup on $TARGET (firewall, backups, swap; waits for cloud-init's Docker)"
-"${ssh_cmd[@]}" "$TARGET" "sudo bash '$APP_DIR/deploy/oci/setup-host.sh'"
+"${ssh_cmd[@]}" "$TARGET" "sudo bash '$APP_DIR/deploy/vm/setup-host.sh'"
 
 echo "==> Deploying on $TARGET"
 # DOMAIN only matters on the first deploy (afterwards it is read from the VM's env file).
-"${ssh_cmd[@]}" "$TARGET" "cd '$APP_DIR' && AGRICOOP_REVISION='$revision' DOMAIN='$domain' bash deploy/oci/deploy.sh"
+"${ssh_cmd[@]}" "$TARGET" "cd '$APP_DIR' && AGRICOOP_REVISION='$revision' DOMAIN='$domain' bash deploy/vm/deploy.sh"

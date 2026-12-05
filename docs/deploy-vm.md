@@ -1,8 +1,14 @@
-# Deploying the demo to Oracle Cloud (OCI)
+# Deploying the demo to one VM (Google Cloud or Oracle Cloud)
 
-One Ubuntu 24.04 ARM VM (`VM.Standard.A1.Flex`, 2 OCPU / 12 GB, Always Free eligible) in the
-region closest to Morocco (Madrid), running the operational plane with Docker Compose behind
-Caddy (automatic HTTPS).
+One Ubuntu 24.04 VM in Madrid (the closest region to Morocco), running the operational plane with
+Docker Compose behind Caddy (automatic HTTPS). Azure stays the analytical plane (Databricks,
+ADLS, ML); the VM only needs outbound HTTPS to reach it. Two ways to create the VM, then the same
+deploy:
+
+- **Google Cloud** (`deploy/vm/gcp-create-vm.sh`): `e2-standard-2` (2 vCPU / 8 GB, amd64) in
+  `europe-southwest1`. Covered by the free-trial credit; no capacity issues.
+- **Oracle Cloud** (`infra/terraform/oci`): `VM.Standard.A1.Flex` (arm64, Always Free) in the
+  tenancy's home region. Free, but Always Free A1 capacity is often exhausted.
 
 | URL                     | What                                |
 | ----------------------- | ----------------------------------- |
@@ -35,26 +41,48 @@ sslip.io resolves those names to the IP, so Let's Encrypt works with no DNS setu
 
 ## Files
 
-| File                                 | Role                                                                               |
-| ------------------------------------ | ---------------------------------------------------------------------------------- |
-| `infra/terraform/oci/`               | VCN, public subnet, NSG (22 from your IP, 80/443 public), VM + cloud-init (Docker) |
-| `deploy/oci/docker-compose.prod.yml` | The stack (hardening, health checks, memory limits, log rotation)                  |
-| `deploy/oci/Caddyfile`               | Reverse proxy and certificates                                                     |
-| `deploy/oci/keycloak.Dockerfile`     | Keycloak production image with the login theme (built with Maven inside Docker)    |
-| `deploy/oci/render-realm.py`         | Production realm from the dev realm: public URLs, no `agricoop-dev-cli`            |
-| `deploy/oci/postgres-init/`          | Keycloak's role and database (first Postgres start)                                |
-| `deploy/oci/.env.prod.example`       | Settings (placeholders). The real file: `/opt/agricoop/.env.prod` on the VM        |
-| `deploy/oci/ship.sh`                 | From your machine: send the committed code to the VM, then deploy                  |
-| `deploy/oci/deploy.sh`               | On the VM: secrets (first run), realm, build, seed, `up -d --wait`                 |
-| `deploy/oci/setup-host.sh`           | On the VM, once: open 80/443 in the host firewall, backup cron                     |
-| `deploy/oci/backup.sh`               | `pg_dump` of both databases, 7 days kept                                           |
+| File                                | Role                                                                            |
+| ----------------------------------- | ------------------------------------------------------------------------------- |
+| `deploy/vm/gcp-create-vm.sh`        | Google Cloud: VPC, firewall (22 from your IP, 80/443 public), static IP, VM     |
+| `deploy/vm/cloud-init.yaml`         | Google Cloud: first boot (Docker, the `ubuntu` user)                            |
+| `infra/terraform/oci/`              | Oracle Cloud: VCN, public subnet, NSG, VM + cloud-init (Docker)                 |
+| `deploy/vm/docker-compose.prod.yml` | The stack (hardening, health checks, memory limits, log rotation)               |
+| `deploy/vm/Caddyfile`               | Reverse proxy and certificates                                                  |
+| `deploy/vm/keycloak.Dockerfile`     | Keycloak production image with the login theme (built with Maven inside Docker) |
+| `deploy/vm/render-realm.py`         | Production realm from the dev realm: public URLs, no `agricoop-dev-cli`         |
+| `deploy/vm/postgres-init/`          | Keycloak's role and database (first Postgres start)                             |
+| `deploy/vm/.env.prod.example`       | Settings (placeholders). The real file: `/opt/agricoop/.env.prod` on the VM     |
+| `deploy/vm/ship.sh`                 | From your machine: send the committed code to the VM, then deploy               |
+| `deploy/vm/deploy.sh`               | On the VM: secrets (first run), realm, build, seed, `up -d --wait`              |
+| `deploy/vm/setup-host.sh`           | On the VM, once: open 80/443 in the host firewall, backup cron                  |
+| `deploy/vm/backup.sh`               | `pg_dump` of both databases, 7 days kept                                        |
 
 Images are **built on the VM** (no registry): the four app images and Keycloak build one after
-another in a few minutes on 2 OCPUs / 12 GB, and no registry credentials or CI changes are
+another in a few minutes on 2 vCPUs / 8 GB, and no registry credentials or CI changes are
 needed. Moving to images built by GitHub Actions and pushed to GHCR is the next step if builds
 get slow (the Dockerfiles are already multi-arch).
 
-## 1. Create the VM (Terraform)
+## 1a. Create the VM on Google Cloud
+
+Prerequisites: a Google Cloud project with billing enabled (the free trial's project works), the
+[gcloud CLI](https://cloud.google.com/sdk/docs/install) signed in (`gcloud auth login`), Git Bash
+on Windows. From the repository root:
+
+```sh
+PROJECT=<project id> SSH_KEY=~/.ssh/agricoop_ssh deploy/vm/gcp-create-vm.sh
+```
+
+It creates (idempotent) the `agricoop-vpc` network, the firewall rules (80/443 from anywhere, 22
+from your current public IP only), a static IP and the VM, creates the SSH key pair if missing,
+and prints the `ship.sh` command. `ADMIN_IP=<ip>` overrides the detected IP; when your IP changes,
+run the script again (it updates the SSH rule) or
+`gcloud compute firewall-rules update agricoop-allow-ssh --source-ranges=<ip>/32`.
+
+Cost: the VM, its 50 GB disk and the static IP come to roughly USD 60–70 a month in Madrid (check the pricing page), taken
+from the trial credit. `gcloud compute instances stop agricoop-app-server --zone europe-southwest1-a`
+stops the VM charge (disk and IP are still billed); deleting the project removes everything.
+
+## 1b. Create the VM on Oracle Cloud (Terraform)
 
 Prerequisites on your machine: Terraform ≥ 1.6, an OCI API key in `~/.oci/config` (profile
 `DEFAULT`), and an SSH key pair at `~/.oci/agricoop_ssh` / `~/.oci/agricoop_ssh.pub`
@@ -95,6 +123,7 @@ terraform -chdir=infra/terraform/oci output instance_public_ip
   ```
 
 - cloud-init installs Docker; `ship.sh` waits for it, so you can deploy right after `apply`.
+- Use `SSH_KEY=~/.oci/agricoop_ssh` in the commands below.
 - If your public IP changes, SSH is refused: update `admin_ip_cidr` and `apply` again.
 
 ## 2. First deploy
@@ -102,7 +131,7 @@ terraform -chdir=infra/terraform/oci output instance_public_ip
 From the repository root on your machine (Git Bash on Windows), on a clean commit:
 
 ```sh
-SSH_KEY=~/.oci/agricoop_ssh deploy/oci/ship.sh ubuntu@<PUBLIC_IP>
+SSH_KEY=~/.ssh/agricoop_ssh deploy/vm/ship.sh ubuntu@<PUBLIC_IP>
 ```
 
 `ship.sh` streams the commit (`git archive`, without `data/`) to `/opt/agricoop/app`, runs
@@ -112,7 +141,7 @@ cron, adds 4 GB of swap) and then `deploy.sh`, which on the first run:
 1. creates `/opt/agricoop/.env.prod` (mode 600) with random secrets and
    `DOMAIN=<ip-with-dashes>.sslip.io` (pass `DOMAIN=example.ma` to `ship.sh` for your own domain,
    after creating A records `shop`, `app`, `auth` → the VM's IP);
-2. renders the production realm into `deploy/oci/generated/`;
+2. renders the production realm into `deploy/vm/generated/`;
 3. builds `api`, `qr`, `web`, `backoffice`, `keycloak` (one at a time);
 4. starts Postgres (schema on the empty volume), runs the demo seed, starts everything and waits
    until every service is healthy.
@@ -123,14 +152,14 @@ Demo users (`client.demo`, `manager.coop02`, `manager.coop01`, `revendeur.demo`,
 share one password, generated on the VM:
 
 ```sh
-ssh -i ~/.oci/agricoop_ssh ubuntu@<PUBLIC_IP> 'grep ^KC_DEMO_PASSWORD /opt/agricoop/.env.prod'
+ssh -i ~/.ssh/agricoop_ssh ubuntu@<PUBLIC_IP> 'grep ^KC_DEMO_PASSWORD /opt/agricoop/.env.prod'
 ```
 
 ### Checks
 
 ```sh
 # On the VM: service health (internal endpoints)
-cd /opt/agricoop/app/deploy/oci
+cd /opt/agricoop/app/deploy/vm
 c() { docker compose --env-file /opt/agricoop/.env.prod -f docker-compose.prod.yml "$@"; }
 c ps
 c exec api wget -qO- http://127.0.0.1:3000/health/ready
@@ -158,7 +187,7 @@ Previous images stay on the VM. Restart on them without rebuilding:
 
 ```sh
 docker images agricoop/api              # tags = deployed commits
-bash /opt/agricoop/app/deploy/oci/deploy.sh --rollback <sha>
+bash /opt/agricoop/app/deploy/vm/deploy.sh --rollback <sha>
 ```
 
 Or check the old commit out locally and `ship.sh` it (full rebuild, mostly cached). The database
@@ -177,7 +206,7 @@ Logs rotate at 10 MB × 5 files per container. Neither Caddy nor nginx logs clie
 ## 6. Admin consoles (SSH tunnel)
 
 ```sh
-ssh -i ~/.oci/agricoop_ssh -L 8080:127.0.0.1:8080 -L 8025:127.0.0.1:8025 ubuntu@<PUBLIC_IP>
+ssh -i ~/.ssh/agricoop_ssh -L 8080:127.0.0.1:8080 -L 8025:127.0.0.1:8025 ubuntu@<PUBLIC_IP>
 ```
 
 - Keycloak: <http://127.0.0.1:8080/admin> — user `admin`, password `KC_ADMIN_PASSWORD`.
@@ -187,13 +216,13 @@ ssh -i ~/.oci/agricoop_ssh -L 8080:127.0.0.1:8080 -L 8025:127.0.0.1:8025 ubuntu@
 
 `setup-host.sh` installs a daily backup at 03:15 (VM time, Africa/Casablanca):
 `/opt/agricoop/backups/<UTC stamp>-agricoop.dump` and `-keycloak.dump`, 7 days kept, log in
-`backup.log`. Run one now with `bash /opt/agricoop/app/deploy/oci/backup.sh`. Copy them off the VM
-if they matter: `scp -i ~/.oci/agricoop_ssh 'ubuntu@<IP>:/opt/agricoop/backups/*.dump' .`
+`backup.log`. Run one now with `bash /opt/agricoop/app/deploy/vm/backup.sh`. Copy them off the VM
+if they matter: `scp -i ~/.ssh/agricoop_ssh 'ubuntu@<IP>:/opt/agricoop/backups/*.dump' .`
 
 Restore (stops the services that write, restores, restarts):
 
 ```sh
-cd /opt/agricoop/app/deploy/oci
+cd /opt/agricoop/app/deploy/vm
 c stop api qr keycloak
 c exec -T postgres pg_restore -U agricoop -d agricoop --clean --if-exists < /opt/agricoop/backups/<stamp>-agricoop.dump
 c exec -T postgres pg_restore -U agricoop -d keycloak --clean --if-exists < /opt/agricoop/backups/<stamp>-keycloak.dump
@@ -239,13 +268,13 @@ to the `api` service and `c up -d api`.
 
 Memory limits (caps, not reservations): Postgres 1.5 GB, Keycloak 1.5 GB (heap ≤ 65 %), API
 768 MB, QR 512 MB, Caddy 256 MB, nginx ×2 and Mailpit 128 MB each, about 5 GB in total. At rest
-the stack uses far less (Keycloak ~0.6 GB, the rest a few hundred MB), so it also runs on the
-1 OCPU / 6 GB shape; the 4 GB swap file covers image builds during updates.
+the stack uses far less (Keycloak ~0.6 GB, the rest a few hundred MB), so it also runs on OCI's
+1 OCPU / 6 GB shape (4 GB is the practical minimum); the 4 GB swap file covers image builds during updates.
 
 ## Troubleshooting
 
 - **No certificate / site unreachable:** port 80 must reach Caddy for Let's Encrypt. Check the
-  NSG (Terraform) and the host firewall (`sudo iptables -L INPUT -n --line-numbers`: the 80/443
+  cloud firewall (Google Cloud: `agricoop-allow-web`; OCI: the NSG) and, on OCI, the host firewall (`sudo iptables -L INPUT -n --line-numbers`: the 80/443
   ACCEPT lines must come before the REJECT; re-run `setup-host.sh`). `c logs caddy` shows ACME errors.
 - **"Invalid parameter: redirect_uri" on sign-in:** the realm's client URLs do not match the
   domain (see "Changing the domain").

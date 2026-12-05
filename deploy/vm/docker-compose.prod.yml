@@ -1,7 +1,8 @@
-# AgriCoop Intelligence — production demo on one OCI VM (Ubuntu 24.04 ARM, 2 OCPU / 12 GB).
-# Runbook: docs/deploy-oci.md. Run through deploy.sh, which passes the secrets file:
+# AgriCoop Intelligence — production demo on one Ubuntu 24.04 VM (amd64 or arm64, 6–8 GB RAM):
+# Google Cloud e2-standard-2 (deploy/vm/gcp-create-vm.sh) or OCI A1 (infra/terraform/oci).
+# Runbook: docs/deploy-vm.md. Run through deploy.sh, which passes the secrets file:
 #
-#   docker compose --env-file /opt/agricoop/.env.prod -f deploy/oci/docker-compose.prod.yml ...
+#   docker compose --env-file /opt/agricoop/.env.prod -f deploy/vm/docker-compose.prod.yml ...
 #
 # Deployed: caddy (only public service: 80/443, automatic HTTPS), web, backoffice, api, qr,
 # keycloak (production mode, login theme baked in), postgres 16, mailpit (internal SMTP sink).
@@ -144,7 +145,7 @@ services:
     <<: [*hardened, *logging]
     build:
       context: ../..
-      dockerfile: deploy/oci/keycloak.Dockerfile
+      dockerfile: deploy/vm/keycloak.Dockerfile
     image: agricoop/keycloak:${IMAGE_TAG:-prod}
     # Optimized production image (kc.sh build ran in the Dockerfile). --import-realm creates the
     # realm on the first start only; later starts keep the realm as it is in the database.
@@ -166,7 +167,7 @@ services:
       KC_LOG_LEVEL: info
       # Heap sized from the container limit below.
       JAVA_OPTS_KC_HEAP: -XX:InitialRAMPercentage=25 -XX:MaxRAMPercentage=65
-      # Substituted into the realm at import time (deploy/oci/generated/realm-agricoop.json).
+      # Substituted into the realm at import time (deploy/vm/generated/realm-agricoop.json).
       KC_DEMO_PASSWORD: ${KC_DEMO_PASSWORD:?set KC_DEMO_PASSWORD in the env file}
       KC_PROVISIONER_SECRET: ${KC_PROVISIONER_SECRET:?set KC_PROVISIONER_SECRET in the env file}
       KC_API_CLIENT_SECRET: ${KC_API_CLIENT_SECRET:?set KC_API_CLIENT_SECRET in the env file}
@@ -224,7 +225,7 @@ services:
       KEYCLOAK_ADMIN_URL: http://keycloak:8080
       KC_PROVISIONER_SECRET: ${KC_PROVISIONER_SECRET:?set KC_PROVISIONER_SECRET in the env file}
       # ANALYTICS_DATABASE_URL is left unset: the gold layer is not built on this VM, so the
-      # back-office analytics pages answer "unavailable" (docs/deploy-oci.md explains how to add it).
+      # back-office analytics pages answer "unavailable" (docs/deploy-vm.md explains how to add it).
       # Power BI stays in demo mode (POWERBI_* unset).
     healthcheck: &node-health
       test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3000/health/ready']

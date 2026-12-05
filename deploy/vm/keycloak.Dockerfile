@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Production Keycloak with the "agricoop" login theme baked in (no Maven or JAR on the VM).
-# Context: repo root (deploy/oci/docker-compose.prod.yml). Filtered by keycloak.Dockerfile.dockerignore.
+# Context: repo root (deploy/vm/docker-compose.prod.yml). Filtered by keycloak.Dockerfile.dockerignore.
 #
 # 1. theme:  builds apps/keycloak-theme into a theme JAR (vite + keycloakify; keycloakify packages
 #            with Maven, installed here). The JAR is platform-independent: built on $BUILDPLATFORM.

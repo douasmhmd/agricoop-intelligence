@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Host setup on the VM. Idempotent: ship.sh runs it before every deploy (or by hand:
-#   sudo bash /opt/agricoop/app/deploy/oci/setup-host.sh).
+#   sudo bash /opt/agricoop/app/deploy/vm/setup-host.sh).
 #
-# 1. Opens 80/443 in the host firewall. OCI's Ubuntu images ship iptables rules that REJECT
+# 1. Opens 80/443 in the host firewall (needed on OCI, a no-op elsewhere: Google Cloud's Ubuntu
+#    images accept everything and filter in the VPC firewall). OCI's images ship iptables rules that REJECT
 #    everything but SSH, even when the network security group allows 80/443. The rules are added
 #    to /etc/iptables/rules.v4 (restored at boot by netfilter-persistent) and applied now.
 #    Only these lines are added: `netfilter-persistent save` would also freeze Docker's own rules.
@@ -46,9 +47,9 @@ echo 'Firewall: 80/tcp, 443/tcp, 443/udp open (live and at boot).'
 # Backups
 install -d -o ubuntu -g ubuntu -m 750 /opt/agricoop/backups
 cat >/etc/cron.d/agricoop-backup <<'EOF'
-# Daily pg_dump of the agricoop and keycloak databases (deploy/oci/backup.sh), 7 days kept.
+# Daily pg_dump of the agricoop and keycloak databases (deploy/vm/backup.sh), 7 days kept.
 SHELL=/bin/bash
-15 3 * * * ubuntu /opt/agricoop/app/deploy/oci/backup.sh >>/opt/agricoop/backups/backup.log 2>&1
+15 3 * * * ubuntu /opt/agricoop/app/deploy/vm/backup.sh >>/opt/agricoop/backups/backup.log 2>&1
 EOF
 chmod 644 /etc/cron.d/agricoop-backup
 echo 'Backups: daily at 03:15 into /opt/agricoop/backups (cron.d/agricoop-backup).'

@@ -2,9 +2,9 @@
 # Deploys (or updates) the stack on the VM. Idempotent: safe to run again after any change.
 # Usually started by ship.sh from your machine; on the VM:
 #
-#   DOMAIN=1-2-3-4.sslip.io bash deploy/oci/deploy.sh     # first deploy (DOMAIN needed once)
-#   bash deploy/oci/deploy.sh                             # update (DOMAIN read from the env file)
-#   bash deploy/oci/deploy.sh --rollback <image tag>      # restart on images built earlier
+#   DOMAIN=1-2-3-4.sslip.io bash deploy/vm/deploy.sh     # first deploy (DOMAIN needed once)
+#   bash deploy/vm/deploy.sh                             # update (DOMAIN read from the env file)
+#   bash deploy/vm/deploy.sh --rollback <image tag>      # restart on images built earlier
 #
 # Steps: secrets file (first run only) → production realm → images (one at a time: the VM has
 # 2 OCPUs) → Postgres → demo seed (idempotent) → every service, waiting until healthy.

@@ -1,4 +1,4 @@
-# Build context filter for deploy/oci/keycloak.Dockerfile (BuildKit reads <Dockerfile>.dockerignore).
+# Build context filter for deploy/vm/keycloak.Dockerfile (BuildKit reads <Dockerfile>.dockerignore).
 # Never send secrets, data or local build output to the builder.
 **/.env
 **/.env.*
@@ -20,4 +20,4 @@ docs
 # Theme JARs built locally (the image builds its own).
 apps/keycloak/providers/*.jar
 **/dist_keycloak
-deploy/oci/generated
+deploy/vm/generated

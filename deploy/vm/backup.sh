@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pg_dump of both databases (business + Keycloak) to the VM's disk, custom format, 7 days kept.
-# Run daily by cron (setup-host.sh) or by hand:  bash /opt/agricoop/app/deploy/oci/backup.sh
-# Restore: docs/deploy-oci.md → "Backup and restore".
+# Run daily by cron (setup-host.sh) or by hand:  bash /opt/agricoop/app/deploy/vm/backup.sh
+# Restore: docs/deploy-vm.md → "Backup and restore".
 set -euo pipefail
 
 cd "$(dirname "$0")"
