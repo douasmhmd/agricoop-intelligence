@@ -266,4 +266,4 @@ A public demo video and screenshots will be added after cloud deployment and ver
 - **Mohamed Douas** — data plane: synthetic data, pipelines, machine learning and business intelligence.
 - **Shared responsibilities** — contracts, architecture, infrastructure and integration.
 
-This academic proof of concept uses synthetic data and simulated external integrations. A license has not been added in the reviewed snapshot; select an appropriate license jointly before presenting the repository as open source.
+This academic proof of concept uses synthetic data and simulated external integrations. 
