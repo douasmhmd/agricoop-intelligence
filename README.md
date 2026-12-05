@@ -4,7 +4,7 @@
 
 AgriCoop Intelligence is designed for Moroccan agricultural cooperatives, with the olive oil value chain as its proof of concept. It connects operational transactions with analytical and predictive capabilities in a single cooperative management experience. The application is container-ready; its target deployment separates the operational plane on Oracle Cloud Infrastructure (OCI) in Casablanca from the analytical plane on Microsoft Azure.
 
-> **Project status:** working local application and Power BI Embedded integration; Azure Databricks notebooks implemented. Automated inter-cloud transfer, infrastructure provisioning and production deployment are pending. This repository is a proof of concept, not a certified production service.
+> **Project status:** working local application and Power BI Embedded integration; Azure Databricks lakehouse with three models orchestrated by a scheduled weekly Job; pull-based write-back from Azure Gold to PostgreSQL implemented. OCI production deployment is pending. This repository is a proof of concept, not a certified production service.
 
 ## Business capabilities
 
@@ -41,8 +41,9 @@ flowchart TD
     ADLS --> DB[Databricks Bronze to Silver to Gold]
     ADLS --> ML[Databricks LightGBM and MLflow]
     ML --> UC[Unity Catalog model registry]
-    ML --> EX[Gold forecast JSON export]
-    EX -. Automated write-back pending .-> PG
+    ML --> EX[Gold JSON exports: forecasts, segments, QR alerts]
+    EX -->|Pull with read-only SAS| WB[Python loaders]
+    WB --> PG
     PG --> GOLD[PostgreSQL Gold SQL views]
     GOLD --> API
     GOLD --> PB[Power BI semantic model]
@@ -73,7 +74,7 @@ React applications use typed API clients generated from OpenAPI, French and Arab
 3. The Python pseudonymizer validates the shared JSON Schema, replaces customer identifiers with HMAC-SHA256 tokens and rejects prohibited personal-data fields. It emits `agricoop.events.pseudo` and date-partitioned local Bronze JSONL files.
 4. The Azure notebooks consume staged event files and ML input Parquet files in Unity Catalog volumes. Automated delivery from the operational plane into these volumes is still to be completed.
 5. Spark deduplicates and normalizes events into Silver Delta tables and produces Gold sales, stock, QR and KPI datasets.
-6. Forecasting produces a registered MLflow model and batch predictions stored in Gold Delta and exported as JSON. The application already reads PostgreSQL forecast tables; the automated Azure-to-PostgreSQL write-back is pending.
+6. Forecasting produces a registered MLflow model and batch predictions stored in Gold Delta and exported as JSON. Customer segments and QR alerts follow the same path. The operational plane pulls these exports with a read-only SAS token and loads them into PostgreSQL (`data/pipelines/charger_*.py`); Azure never writes to the operational database.
 7. The operational analytical path uses PostgreSQL Gold views and the embedded Power BI report to return decision-ready insights to the manager.
 
 ## Data engineering and lakehouse
@@ -81,9 +82,18 @@ React applications use typed API clients generated from OpenAPI, French and Arab
 | Notebook | Implementation |
 | --- | --- |
 | [`01_bronze_ingestion.ipynb`](data/databricks/01_bronze_ingestion.ipynb) | Read staged JSON events, deduplicate by event ID, parse timestamps and payloads, write Silver Delta and Gold datasets |
-| [`02_ml_prevision_demande.ipynb`](data/databricks/02_ml_prevision_demande.ipynb) | Read weekly Parquet inputs, compare forecasting methods, track experiments, register a model and run batch scoring |
+| [`02_ml_prevision_demande.ipynb`](data/databricks/02_ml_prevision_demande.ipynb) | Training and experiments: compare forecasting methods, walk-forward evaluation, register the model in Unity Catalog (`ml` schema) |
+| [`03_ml_segmentation_clients.ipynb`](data/databricks/03_ml_segmentation_clients.ipynb) | RFM + K-means on pseudonymised customers (HMAC tokens); a `reentrainer` widget separates retraining from scheduled inference, with an adjusted Rand index consistency check |
+| [`04_ml_detection_copies_qr.ipynb`](data/databricks/04_ml_detection_copies_qr.ipynb) | Business rules compared with Isolation Forest on scan features; two-level alerts written to Gold |
+| [`05_job_scoring_prevision.ipynb`](data/databricks/05_job_scoring_prevision.ipynb) | Inference only: loads the `@Candidate` model from Unity Catalog, scores the next week, writes Gold and exports JSON |
 
-Silver includes normalized `events`. Gold includes `ventes`, `mouvements_stock`, `kpi_cooperative`, `scans_qr`, historical daily sales and `prevision_demande`. The notebooks contain explicit external Delta storage paths and Unity Catalog table names tied to the development workspace. They currently use batch operations and several overwrite writes; they are not a continuously running streaming lakehouse. Parameterized paths, incremental processing, scheduling and replay tests are next steps.
+### Weekly Databricks Job
+
+The `agricoop-hebdo` Job runs every Monday at 05:00 (Africa/Casablanca) on serverless compute, from the `main` branch of this repository. Ingestion runs first; the three models then run in parallel. Training stays in the experiment notebooks; the Job only runs inference.
+
+![Databricks Job agricoop-hebdo: bronze ingestion followed by three parallel model tasks](docs/images/databricks-job-agricoop-hebdo.png)
+
+Silver includes normalized `events`. Gold includes `ventes`, `mouvements_stock`, `kpi_cooperative`, `scans_qr`, historical daily sales and `prevision_demande`. The notebooks contain explicit external Delta storage paths and Unity Catalog table names tied to the development workspace. They currently use batch operations and several overwrite writes; they are not a continuously running streaming lakehouse. A weekly Job schedules them (see below); parameterized paths, incremental processing (Auto Loader) and replay tests are next steps.
 
 The local synthetic data factory (`data/synthetic-factory/01_generateur.ipynb`) uses a fixed seed, Pandera validation, business checks and an audit manifest. The `is_synthetic` flag separates generated records from application-originated records where supported.
 
@@ -91,9 +101,9 @@ The local synthetic data factory (`data/synthetic-factory/01_generateur.ipynb`) 
 
 | Capability | Approach | Integration |
 | --- | --- | --- |
-| Demand forecasting | Weekly product-level LightGBM; baseline, naive and stockout-corrected variants; chronological and walk-forward evaluation | Local PostgreSQL write-back and Azure notebook with MLflow / Unity Catalog |
-| Customer segmentation | RFM indicators, K-means for individuals and a business rule for resellers | Local Gold segmentation output |
-| QR anomaly detection | Scan-derived features, business rules compared with Isolation Forest | Local Gold alerts and operational QR checks |
+| Demand forecasting | Weekly product-level LightGBM; baseline, naive and stockout-corrected variants; chronological and walk-forward evaluation | Azure training notebook, Unity Catalog model (`ml` schema), inference-only Job task and PostgreSQL write-back |
+| Customer segmentation | RFM indicators, K-means for individuals and a business rule for resellers | Databricks on pseudonymised tokens, Unity Catalog model, re-identification only on the operational side |
+| QR anomaly detection | Scan-derived features, business rules compared with Isolation Forest | Databricks Gold alerts loaded into PostgreSQL for the back office |
 
 The forecasting pipeline explicitly distinguishes observed sales from latent demand: stockouts can censor observed demand. Synthetic latent demand is used for evaluation rather than as a model feature. The Azure notebook logs metrics, signatures and models with MLflow, wraps inference preprocessing as a PyFunc model, registers it in Unity Catalog with a `Candidate` alias, and exports batch predictions for downstream write-back. The ML inputs are staged separately; their automated generation from the cloud lakehouse is not established by this snapshot.
 
@@ -155,12 +165,12 @@ packages/                # Shared DB access, validation, events, UI and testing 
 contracts/               # SQL schema, migrations, event schemas, OpenAPI contracts
 data/
   synthetic-factory/     # Reproducible synthetic data and validation
-  pipelines/             # Outbox relay, pseudonymization, event simulation
+  pipelines/             # Outbox relay, pseudonymization, event simulation, Gold write-back loaders
   databricks/            # Azure lakehouse and forecasting notebooks
   ml/                    # Local ML notebooks
   bi/                    # PostgreSQL Gold views and PBIX report
 infra/
-  terraform/oci/         # Reserved for OCI infrastructure
+  terraform/oci/         # OCI network, security and Always Free compute (not yet applied)
   terraform/azure/       # Reserved for Azure infrastructure
   helm/                  # Reserved for Kubernetes deployment
 docs/                    # Engineering conventions, BI setup, application changelog
@@ -229,7 +239,7 @@ flowchart LR
     BI --> S
 ```
 
-The initial cloud MVP will reuse the existing images and Compose definitions on OCI, with Azure Databricks and ADLS for analytical processing. The next production-oriented iteration will provision networks, managed secrets, registry and deployment automation through Terraform, then evaluate OKE, managed database options, backup/recovery, observability and high availability. The `infra/` folders in this snapshot are placeholders, not deployable modules.
+The initial cloud MVP will reuse the existing images and Compose definitions on OCI, with Azure Databricks and ADLS for analytical processing. The next production-oriented iteration will provision networks, managed secrets, registry and deployment automation through Terraform, then evaluate OKE, managed database options, backup/recovery, observability and high availability. `infra/terraform/oci` describes the MVP network and compute; the other `infra/` folders are placeholders.
 
 Before public exposure, validate private database and broker networking, HTTPS, OIDC redirects, CORS/CSP, database backup/restore, secret rotation, the inter-cloud identity and transfer mechanism, Power BI refresh and capacity, and tenant isolation across all layers.
 
@@ -244,8 +254,10 @@ A public demo video and screenshots will be added after cloud deployment and ver
 - [ ] Clean and parameterize notebooks; complete a fresh-run validation
 - [ ] Verify CI results, tenant isolation and report refresh
 - [ ] Deploy existing application images to OCI
-- [ ] Automate pseudonymized event delivery and forecast write-back
-- [ ] Schedule Databricks jobs and configure analytical serving
+- [x] Pull-based write-back of forecasts, segments and QR alerts to PostgreSQL
+- [x] Weekly Databricks Job (ingestion + three models, serverless)
+- [ ] Automate pseudonymized event delivery to ADLS and schedule the loaders on OCI
+- [ ] Configure direct analytical serving from Databricks
 - [ ] Publish a sanitized demo video and architecture screenshots
 
 ## Contributors
