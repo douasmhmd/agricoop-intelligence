@@ -65,3 +65,7 @@ data/lake/
 # Production deploy (deploy/vm): rendered realm and a local secrets file, never committed
 deploy/vm/generated/
 deploy/vm/.env.prod
+
+# Dumps et exports locaux
+*.dump
+*.pbix.pbix
