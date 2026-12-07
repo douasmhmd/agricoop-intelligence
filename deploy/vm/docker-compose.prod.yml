@@ -192,7 +192,9 @@ services:
         condition: service_healthy
     deploy:
       resources:
-        limits: { cpus: '1.5', memory: 1536M }
+        # No limit may exceed the VM's CPU count (Docker refuses to start the container): keep
+        # every limit at 1.0 or less so the stack also starts on a 1-OCPU VM.
+        limits: { cpus: '1.0', memory: 1536M }
 
   mailpit:
     <<: [*hardened, *logging]
