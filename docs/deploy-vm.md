@@ -23,20 +23,22 @@ sslip.io resolves those names to the IP, so Let's Encrypt works with no DNS setu
 
 | Deployed                                                                      | Not deployed                                     |
 | ----------------------------------------------------------------------------- | ------------------------------------------------ |
-| `caddy` (only public service: 80/443)                                         | `outbox-relay`, Redpanda, Redpanda Console       |
-| `web`, `backoffice` (nginx images; proxy `/api/v1`, `/qr/v1` to the services) | Python pseudonymiser, data pipelines             |
+| `caddy` (only public service: 80/443)                                         | Redpanda Console                                 |
+| `web`, `backoffice` (nginx images; proxy `/api/v1`, `/qr/v1` to the services) | Python pseudonymiser, data pipelines (host, §11) |
 | `api`, `qr` (NestJS; internal only)                                           | Azure, Databricks, ML, `infra/terraform/azure`   |
 | `keycloak` 26.8 (`start --optimized`, theme baked in, own database)           | Helm / OKE                                       |
 | `postgres` 16 (`schema.sql`, `contracts/migrations`, `apps/dev/seed`)         | Gold layer until the seed dump is restored (§10) |
 | `mailpit` (internal SMTP sink: e-mails are caught, never delivered)           | Power BI (stays in demo mode)                    |
+| `redpanda` (one broker) and `outbox-relay` (outbox → `agricoop.events`)       |                                                  |
 
-- The API and QR service do not use Kafka: the API writes its events to the `outbox` table and,
-  without the relay, the rows simply accumulate there (nothing else changes).
+- The API and QR service do not use Kafka: they write their events to the `outbox` table, and
+  `outbox-relay` publishes them to Redpanda (topic `agricoop.events`, key `coop_id`). What happens
+  next (pseudonymisation, upload to Azure bronze) belongs to the data plane (§11).
 - Until the data plane's seed dump is restored (§10), the back-office analytics pages say the
   analytics are unavailable: the gold views read COOP01's history from that dump.
 - Only Caddy listens publicly. The API, the QR service and Mailpit's SMTP are on the internal
-  Docker network; Postgres also listens on the VM's loopback (`127.0.0.1:5432`) for the data
-  plane's loaders (§10); Keycloak's admin console (`127.0.0.1:8080`) and Mailpit's UI
+  Docker network; Postgres (`127.0.0.1:5432`) and Redpanda (`127.0.0.1:19092`) also listen on the
+  VM's loopback for the data plane's scripts (§10, §11); Keycloak's admin console (`127.0.0.1:8080`) and Mailpit's UI
   (`127.0.0.1:8025`) are reachable through an SSH tunnel only. `/admin` on `auth.<DOMAIN>` is
   blocked.
 
@@ -290,10 +292,39 @@ over privately. `db-roles.sh` (run by every deploy and by `restore-seed.sh`) giv
 second NSG rule (a local, uncommitted `.tf` file next to the Terraform code, like
 `compute_override.tf`).
 
+## 11. Event stream: outbox → Redpanda → Azure bronze
+
+The API and QR service write `commande_creee`, `stock_modifie` and `qr_scanne` to the `outbox`
+table. `outbox-relay` publishes them to Redpanda (`agricoop.events`; invalid rows go to
+`agricoop.events.dead_letter` without payload) and marks them `publie`. Redpanda keeps its data
+in the `redpanda_data` volume (7-day retention by default).
+
+From there the data plane runs on the host, from `/opt/agricoop/pipelines` (same rule as §10):
+
+1. `pseudonymiseur.py` reads `agricoop.events` (consumer group `pseudonymisation`) with
+   `AGRICOOP_BROKERS=127.0.0.1:19092`, replaces `client_id` with an HMAC token
+   (`AGRICOOP_CLE_PSEUDO`, which never leaves the VM), publishes to `agricoop.events.pseudo` and
+   writes `bronze/date=…/evenements.jsonl` under `AGRICOOP_BRONZE`;
+2. `envoyer_bronze.py` uploads finished days to the ADLS `bronze` container with its own
+   service principal (`sp-agricoop-oci-bronze`, bronze container only).
+
+Only pseudonymised events leave OCI. Never run `data/pipelines/relais_outbox.py` while
+`outbox-relay` runs (one relay at a time).
+
+Checks on the VM:
+
+```sh
+cd /opt/agricoop/app/deploy/vm
+docker compose --env-file /opt/agricoop/.env.prod -f docker-compose.prod.yml exec redpanda rpk topic list
+docker compose --env-file /opt/agricoop/.env.prod -f docker-compose.prod.yml exec redpanda   rpk topic consume agricoop.events -n 3 -o -3      # last three events
+curl -s 127.0.0.1:3002/metrics | grep -i outbox     # relay counters
+```
+
 ## Resources
 
 Memory limits (caps, not reservations): Postgres 1.5 GB, Keycloak 1.5 GB (heap ≤ 65 %), API
-768 MB, QR 512 MB, Caddy 256 MB, nginx ×2 and Mailpit 128 MB each, about 5 GB in total. At rest
+768 MB, QR 512 MB, Redpanda 1 GB (512 MB for the broker itself), relay 256 MB, Caddy 256 MB,
+nginx ×2 and Mailpit 128 MB each, about 6 GB in total. At rest
 the stack uses far less (Keycloak ~0.6 GB, the rest a few hundred MB), so it also runs on OCI's
 1 OCPU / 6 GB shape (4 GB is the practical minimum); the 4 GB swap file covers image builds during updates.
 

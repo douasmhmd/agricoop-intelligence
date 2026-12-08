@@ -5,14 +5,16 @@
 #   docker compose --env-file /opt/agricoop/.env.prod -f deploy/vm/docker-compose.prod.yml ...
 #
 # Deployed: caddy (only public service: 80/443, automatic HTTPS), web, backoffice, api, qr,
-# keycloak (production mode, login theme baked in), postgres 16, mailpit (internal SMTP sink).
-# NOT deployed: outbox-relay, Redpanda and its console, the data plane (Python, Azure, ML).
-# The API writes its outbox rows to Postgres; without the relay they simply accumulate.
+# keycloak (production mode, login theme baked in), postgres 16, mailpit (internal SMTP sink),
+# redpanda (single broker, internal) and outbox-relay (outbox rows -> topic agricoop.events).
+# NOT deployed: the Redpanda console and the data plane itself (Python, Azure, ML): the data
+# plane's pseudonymiser and bronze upload run on the host and read Redpanda on 127.0.0.1:19092.
 #
 # Public URLs: https://shop.${DOMAIN} (storefront), https://app.${DOMAIN} (back office),
 # https://auth.${DOMAIN} (Keycloak). The SPAs proxy /api/v1 and /qr/v1 to the internal services.
 # Admin-only ports are bound to 127.0.0.1 on the VM (reach them with an SSH tunnel):
 #   Keycloak admin console 127.0.0.1:8080/admin · Mailpit UI 127.0.0.1:8025
+#   Redpanda Kafka API 127.0.0.1:19092 (host scripts) · relay probes/metrics 127.0.0.1:3002
 name: agricoop-prod
 
 x-logging: &logging
@@ -266,6 +268,63 @@ services:
       resources:
         limits: { cpus: '0.5', memory: 512M }
 
+  # Single Redpanda broker for the event stream (topic agricoop.events, key coop_id). Two
+  # listeners: redpanda:9092 on the compose network (the relay) and 127.0.0.1:19092 on the VM
+  # (the data plane's pseudonymiser, run on the host). Never published beyond the loopback.
+  redpanda:
+    <<: [*hardened, *logging]
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      # One broker, no tuning of the host; topics are created on first use (agricoop.events.pseudo).
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:19092
+    ports: ['127.0.0.1:19092:19092']
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ['CMD-SHELL', "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 1G }
+
+  # Transactional outbox -> Redpanda (at least once; invalid rows go to agricoop.events.dead_letter
+  # without payload). Run one relay at a time: never data/pipelines/relais_outbox.py alongside it.
+  outbox-relay:
+    <<: *node-service
+    build:
+      context: ../..
+      dockerfile: apps/docker/node-service.Dockerfile
+      args: { APP: outbox-relay }
+    image: agricoop/outbox-relay:${IMAGE_TAG:-prod}
+    environment:
+      PORT: 3002
+      DATABASE_URL: postgres://agricoop:${POSTGRES_PASSWORD}@postgres:5432/agricoop
+      KAFKA_BROKERS: redpanda:9092
+      LOG_LEVEL: info
+    ports: ['127.0.0.1:3002:3002']
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    healthcheck:
+      <<: *node-health
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3002/health/ready']
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+
   web:
     <<: *spa
     build:
@@ -293,3 +352,4 @@ volumes:
   pgdata:
   caddy_data:
   caddy_config:
+  redpanda_data:

@@ -60,7 +60,7 @@ if [ -n "$rollback" ]; then
   compose up -d --wait --remove-orphans
 else
   # 3. Images, one at a time (memory and CPU headroom on the VM).
-  for service in api qr web backoffice keycloak; do
+  for service in api qr outbox-relay web backoffice keycloak; do
     log "Building $service ($IMAGE_TAG)"
     compose build "$service"
   done
