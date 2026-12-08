@@ -27,35 +27,40 @@ sslip.io resolves those names to the IP, so Let's Encrypt works with no DNS setu
 | `web`, `backoffice` (nginx images; proxy `/api/v1`, `/qr/v1` to the services) | Python pseudonymiser, data pipelines             |
 | `api`, `qr` (NestJS; internal only)                                           | Azure, Databricks, ML, `infra/terraform/azure`   |
 | `keycloak` 26.8 (`start --optimized`, theme baked in, own database)           | Helm / OKE                                       |
-| `postgres` 16 (`contracts/db/schema.sql` + `apps/dev/seed`)                   | Gold analytics layer (see "Optional: analytics") |
+| `postgres` 16 (`schema.sql`, `contracts/migrations`, `apps/dev/seed`)         | Gold layer until the seed dump is restored (§10) |
 | `mailpit` (internal SMTP sink: e-mails are caught, never delivered)           | Power BI (stays in demo mode)                    |
 
 - The API and QR service do not use Kafka: the API writes its events to the `outbox` table and,
   without the relay, the rows simply accumulate there (nothing else changes).
-- The back-office analytics pages say the analytics are unavailable (`ANALYTICS_DATABASE_URL`
-  unset): the gold views read COOP01's data from the data plane's seed dump, which is not loaded.
-- Only Caddy listens publicly. Postgres, the API, the QR service and Mailpit's SMTP are on the
-  internal Docker network; Keycloak's admin console (`127.0.0.1:8080`) and Mailpit's UI
+- Until the data plane's seed dump is restored (§10), the back-office analytics pages say the
+  analytics are unavailable: the gold views read COOP01's history from that dump.
+- Only Caddy listens publicly. The API, the QR service and Mailpit's SMTP are on the internal
+  Docker network; Postgres also listens on the VM's loopback (`127.0.0.1:5432`) for the data
+  plane's loaders (§10); Keycloak's admin console (`127.0.0.1:8080`) and Mailpit's UI
   (`127.0.0.1:8025`) are reachable through an SSH tunnel only. `/admin` on `auth.<DOMAIN>` is
   blocked.
 
 ## Files
 
-| File                                | Role                                                                            |
-| ----------------------------------- | ------------------------------------------------------------------------------- |
-| `deploy/vm/gcp-create-vm.sh`        | Google Cloud: VPC, firewall (22 from your IP, 80/443 public), static IP, VM     |
-| `deploy/vm/cloud-init.yaml`         | Google Cloud: first boot (Docker, the `ubuntu` user)                            |
-| `infra/terraform/oci/`              | Oracle Cloud: VCN, public subnet, NSG, VM + cloud-init (Docker)                 |
-| `deploy/vm/docker-compose.prod.yml` | The stack (hardening, health checks, memory limits, log rotation)               |
-| `deploy/vm/Caddyfile`               | Reverse proxy and certificates                                                  |
-| `deploy/vm/keycloak.Dockerfile`     | Keycloak production image with the login theme (built with Maven inside Docker) |
-| `deploy/vm/render-realm.py`         | Production realm from the dev realm: public URLs, no `agricoop-dev-cli`         |
-| `deploy/vm/postgres-init/`          | Keycloak's role and database (first Postgres start)                             |
-| `deploy/vm/.env.prod.example`       | Settings (placeholders). The real file: `/opt/agricoop/.env.prod` on the VM     |
-| `deploy/vm/ship.sh`                 | From your machine: send the committed code to the VM, then deploy               |
-| `deploy/vm/deploy.sh`               | On the VM: secrets (first run), realm, build, seed, `up -d --wait`              |
-| `deploy/vm/setup-host.sh`           | On the VM, once: open 80/443 in the host firewall, backup cron                  |
-| `deploy/vm/backup.sh`               | `pg_dump` of both databases, 7 days kept                                        |
+| File                                     | Role                                                                            |
+| ---------------------------------------- | ------------------------------------------------------------------------------- |
+| `deploy/vm/gcp-create-vm.sh`             | Google Cloud: VPC, firewall (22 from your IP, 80/443 public), static IP, VM     |
+| `deploy/vm/cloud-init.yaml`              | Google Cloud: first boot (Docker, the `ubuntu` user)                            |
+| `infra/terraform/oci/`                   | Oracle Cloud: VCN, public subnet, NSG, VM + cloud-init (Docker)                 |
+| `deploy/vm/docker-compose.prod.yml`      | The stack (hardening, health checks, memory limits, log rotation)               |
+| `deploy/vm/Caddyfile`                    | Reverse proxy and certificates                                                  |
+| `deploy/vm/keycloak.Dockerfile`          | Keycloak production image with the login theme (built with Maven inside Docker) |
+| `deploy/vm/render-realm.py`              | Production realm from the dev realm: public URLs, no `agricoop-dev-cli`         |
+| `deploy/vm/postgres-init/`               | Keycloak's role and database (first Postgres start)                             |
+| `deploy/vm/.env.prod.example`            | Settings (placeholders). The real file: `/opt/agricoop/.env.prod` on the VM     |
+| `deploy/vm/ship.sh`                      | From your machine: send the committed code to the VM, then deploy               |
+| `deploy/vm/deploy.sh`                    | On the VM: secrets (first run), realm, build, seed, `up -d --wait`              |
+| `deploy/vm/setup-host.sh`                | On the VM, once: open 80/443 in the host firewall, backup cron                  |
+| `deploy/vm/backup.sh`                    | `pg_dump` of both databases, 7 days kept                                        |
+| `deploy/vm/db-roles.sh`                  | Roles `pipeline_azure` (data-plane loaders) and `analytics_reader` (API, gold)  |
+| `deploy/vm/restore-seed.sh`              | Loads the data plane's seed dump (COOP01, gold), then turns analytics on        |
+| `deploy/vm/docker-compose.analytics.yml` | Gives the API `ANALYTICS_DATABASE_URL` once `ANALYTICS_ENABLED=1`               |
+| `deploy/vm/lib.sh`                       | Helpers shared by the scripts above (env file, compose, migrations)             |
 
 Images are **built on the VM** (no registry): the four app images and Keycloak build one after
 another in a few minutes on 2 vCPUs / 8 GB, and no registry credentials or CI changes are
@@ -234,15 +239,17 @@ c up -d --wait
 Edit `/opt/agricoop/.env.prod` on the VM, then apply as below. `c up -d` recreates the containers
 whose settings changed.
 
-| Secret                  | How                                                                                                             |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `POSTGRES_PASSWORD`     | `c exec postgres psql -U agricoop -c "ALTER USER agricoop PASSWORD '<new>'"`, edit the file, `c up -d`          |
-| `KEYCLOAK_DB_PASSWORD`  | `c exec postgres psql -U agricoop -c "ALTER ROLE keycloak PASSWORD '<new>'"`, edit the file, `c up -d keycloak` |
-| `KC_PROVISIONER_SECRET` | Admin console → Clients → `agricoop-provisioner` → Credentials → Regenerate; put it in the file; `c up -d api`  |
-| `KC_API_CLIENT_SECRET`  | Same for `agricoop-api` (no service uses it today); keep the file in sync                                       |
-| `KC_ADMIN_PASSWORD`     | Only used on Keycloak's first start: change it in the admin console (master realm → Users → admin)              |
-| `KC_DEMO_PASSWORD`      | Only used at the realm import: reset each demo user's password in the admin console, update the file            |
-| `PAYMENT_MOCK_SECRET`   | Edit the file, `c up -d api` (payments in progress at that moment fail their signature check)                   |
+| Secret                      | How                                                                                                             |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `POSTGRES_PASSWORD`         | `c exec postgres psql -U agricoop -c "ALTER USER agricoop PASSWORD '<new>'"`, edit the file, `c up -d`          |
+| `KEYCLOAK_DB_PASSWORD`      | `c exec postgres psql -U agricoop -c "ALTER ROLE keycloak PASSWORD '<new>'"`, edit the file, `c up -d keycloak` |
+| `KC_PROVISIONER_SECRET`     | Admin console → Clients → `agricoop-provisioner` → Credentials → Regenerate; put it in the file; `c up -d api`  |
+| `KC_API_CLIENT_SECRET`      | Same for `agricoop-api` (no service uses it today); keep the file in sync                                       |
+| `KC_ADMIN_PASSWORD`         | Only used on Keycloak's first start: change it in the admin console (master realm → Users → admin)              |
+| `KC_DEMO_PASSWORD`          | Only used at the realm import: reset each demo user's password in the admin console, update the file            |
+| `PAYMENT_MOCK_SECRET`       | Edit the file, `c up -d api` (payments in progress at that moment fail their signature check)                   |
+| `PIPELINE_AZURE_PASSWORD`   | Edit the file, `bash deploy/vm/db-roles.sh`, give the new value to the data plane (their `.env`)                |
+| `ANALYTICS_READER_PASSWORD` | Edit the file, `bash deploy/vm/db-roles.sh`, `c up -d api`                                                      |
 
 ## 9. Changing the domain or the realm
 
@@ -255,14 +262,33 @@ realm over instead (loses registered users), delete it in the admin console and 
 Self-registration stays open as in the dev realm, but the verification e-mail ends up in Mailpit:
 new accounts cannot finish signing up. Use the demo users, or add a real SMTP server to the realm.
 
-## Optional: analytics (gold layer)
+## 10. Data plane: seed dump, analytics and the Azure loaders
 
-Not enabled: the gold views (`data/bi/`) read COOP01's history from the data plane's seed dump.
-To enable it, restore that dump into the VM's Postgres (`pg_restore`, as in `scripts/restore-seed.mjs`),
-run `data/bi/01..04` (which creates `analytics_reader`; set its password to
-`ANALYTICS_READER_PASSWORD`), then add
-`ANALYTICS_DATABASE_URL: postgres://analytics_reader:${ANALYTICS_READER_PASSWORD}@postgres:5432/agricoop`
-to the `api` service and `c up -d api`.
+**Seed dump (COOP01 and the gold layer).** The VM starts with COOP02's demo data only. The data
+plane's `agricoop_seed.dump` (all tables with COOP01, ML outputs, gold views; it contains
+`client_pii`: share it privately, never in git) is loaded with:
+
+```sh
+scp -i ~/.oci/agricoop_ssh agricoop_seed.dump ubuntu@<IP>:/opt/agricoop/
+ssh -i ~/.oci/agricoop_ssh ubuntu@<IP> 'bash /opt/agricoop/app/deploy/vm/restore-seed.sh /opt/agricoop/agricoop_seed.dump'
+```
+
+It backs up first, replaces the `agricoop` database (Keycloak's is kept), applies
+`contracts/migrations`, re-seeds COOP02, sets the roles, writes `ANALYTICS_ENABLED=1` and restarts
+the API with `docker-compose.analytics.yml`: the back-office analytics pages then work.
+
+**Loaders (Azure gold → PostgreSQL).** The data plane installs `data/pipelines/charger_*.py` in
+`/opt/agricoop/pipelines` (never in `/opt/agricoop/app`, which each deploy replaces) with its own
+`.env` (mode 600) and a Monday 07:00 cron. They connect as `pipeline_azure` on
+`127.0.0.1:5432`; its password is `PIPELINE_AZURE_PASSWORD` in `/opt/agricoop/.env.prod`, handed
+over privately. `db-roles.sh` (run by every deploy and by `restore-seed.sh`) gives it: SELECT on
+`cooperative`, `produit`, `client`, `qr_code`, `unite` (never `client_pii`); writes on
+`prevision_produit`; ownership of `gold.segment_client` and `gold.alerte_qr`, whose rows
+`analytics_reader` can read.
+
+**SSH for a teammate.** Add their public key to `~ubuntu/.ssh/authorized_keys` and their IP as a
+second NSG rule (a local, uncommitted `.tf` file next to the Terraform code, like
+`compute_override.tf`).
 
 ## Resources
 

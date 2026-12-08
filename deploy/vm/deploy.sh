@@ -13,13 +13,11 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-ENV_FILE=${AGRICOOP_ENV_FILE:-/opt/agricoop/.env.prod}
-STATE_DIR=$(dirname "$ENV_FILE")
 PYTHON=${PYTHON:-python3}
 export IMAGE_TAG=${AGRICOOP_REVISION:-prod}
-
-compose() { docker compose --env-file "$ENV_FILE" -f docker-compose.prod.yml "$@"; }
-log() { printf '\n==> %s\n' "$*"; }
+# ENV_FILE, STATE_DIR, log, compose (adds docker-compose.analytics.yml when enabled), migrations.
+# shellcheck source=lib.sh
+. ./lib.sh
 
 rollback=''
 if [ "${1:-}" = '--rollback' ]; then
@@ -70,8 +68,12 @@ else
   # 4. Database (schema on the first start), then the demo data.
   log 'Starting Postgres'
   compose up -d --wait postgres
+  log 'Migrations (contracts/migrations, idempotent)'
+  apply_migrations
   log 'Seeding demo data (idempotent)'
   compose run --rm db-seed
+  # Data-plane roles (pipeline_azure, analytics_reader); grants follow the tables that exist.
+  bash db-roles.sh
 
   # 5. Everything else.
   log 'Starting the stack'

@@ -105,6 +105,9 @@ services:
       POSTGRES_DB: agricoop
       # Read by postgres-init/00-keycloak-db.sh (first start only).
       KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?set KEYCLOAK_DB_PASSWORD in the env file}
+    # On the VM's loopback only (never 0.0.0.0): the data plane's loaders, run by cron on the
+    # host, connect as pipeline_azure (db-roles.sh). The cloud firewall does not open 5432 either.
+    ports: ['127.0.0.1:5432:5432']
     volumes:
       - pgdata:/var/lib/postgresql/data
       # First start only (empty volume): Keycloak's database, then the business schema as it is.
@@ -226,8 +229,8 @@ services:
       PAYMENT_MOCK_SECRET: ${PAYMENT_MOCK_SECRET:?set PAYMENT_MOCK_SECRET in the env file}
       KEYCLOAK_ADMIN_URL: http://keycloak:8080
       KC_PROVISIONER_SECRET: ${KC_PROVISIONER_SECRET:?set KC_PROVISIONER_SECRET in the env file}
-      # ANALYTICS_DATABASE_URL is left unset: the gold layer is not built on this VM, so the
-      # back-office analytics pages answer "unavailable" (docs/deploy-vm.md explains how to add it).
+      # ANALYTICS_DATABASE_URL comes from docker-compose.analytics.yml once restore-seed.sh has
+      # loaded the gold layer; until then the back-office analytics pages answer "unavailable".
       # Power BI stays in demo mode (POWERBI_* unset).
     healthcheck: &node-health
       test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3000/health/ready']

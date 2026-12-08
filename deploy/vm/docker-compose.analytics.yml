@@ -1,0 +1,7 @@
+# Added to docker-compose.prod.yml by lib.sh when the env file has ANALYTICS_ENABLED=1, which
+# restore-seed.sh sets once the gold layer exists: the API then serves /api/analytics/* from the
+# gold schema as the read-only role analytics_reader (db-roles.sh).
+services:
+  api:
+    environment:
+      ANALYTICS_DATABASE_URL: postgres://analytics_reader:${ANALYTICS_READER_PASSWORD:?set ANALYTICS_READER_PASSWORD in the env file}@postgres:5432/agricoop
