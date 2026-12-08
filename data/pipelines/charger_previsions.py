@@ -14,9 +14,11 @@ Garanties :
 - Une seule transaction : tout est chargé ou rien ne l'est.
 - Idempotent : relancer le chargement met à jour les mêmes lignes (UPSERT).
 
-Accès ADLS : jeton SAS en LECTURE SEULE (droits r + l) sur le container gold,
-dans la variable d'environnement AGRICOOP_GOLD_SAS. Jamais écrit dans un fichier.
-En production : identité de service + secret dans OCI Vault.
+Accès ADLS, deux modes (lecture seule dans les deux cas) :
+- poste de développement : jeton SAS (droits r + l) dans AGRICOOP_GOLD_SAS ;
+- VM OCI (cron) : service principal Entra « sp-agricoop-oci », rôle Storage Blob Data Reader
+  sur le container gold uniquement, via AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET.
+Les secrets ne sont jamais écrits dans le dépôt (fichier protégé sur la VM, OCI Vault en production).
 
 Utilisation, depuis la racine du dépôt :
     python data/pipelines/charger_previsions.py                          # dernière semaine exportée
@@ -42,17 +44,24 @@ TYPES_AUTORISES = {"simulation_apres_historique", "operationnelle"}
 
 
 def client_gold():
-    sas = os.getenv("AGRICOOP_GOLD_SAS")
-    if not sas:
-        sys.exit("AGRICOOP_GOLD_SAS manquant : crée un jeton SAS en lecture seule sur le container gold.")
-    sas = sas.strip().lstrip("?")
-    if "sig=" not in sas or "sp=" not in sas:
-        sys.exit("AGRICOOP_GOLD_SAS ne ressemble pas à un jeton SAS (il doit contenir sp= et sig=). "
-                 "Copie le champ « Blob SAS token » du portail Azure.")
     from azure.storage.filedatalake import DataLakeServiceClient
 
-    service = DataLakeServiceClient(f"https://{COMPTE}.dfs.core.windows.net", credential=sas)
-    return service.get_file_system_client(CONTAINER)
+    url = f"https://{COMPTE}.dfs.core.windows.net"
+    sas = os.getenv("AGRICOOP_GOLD_SAS")
+    if sas:
+        sas = sas.strip().lstrip("?")
+        if "sig=" not in sas or "sp=" not in sas:
+            sys.exit("AGRICOOP_GOLD_SAS ne ressemble pas à un jeton SAS (il doit contenir sp= et sig=). "
+                     "Copie le champ « Blob SAS token » du portail Azure.")
+        credential = sas
+    elif all(os.getenv(v) for v in ("AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET")):
+        from azure.identity import ClientSecretCredential
+        credential = ClientSecretCredential(os.environ["AZURE_TENANT_ID"], os.environ["AZURE_CLIENT_ID"],
+                                            os.environ["AZURE_CLIENT_SECRET"])
+    else:
+        sys.exit("Aucun accès ADLS : définis AGRICOOP_GOLD_SAS (poste local) ou "
+                 "AZURE_TENANT_ID, AZURE_CLIENT_ID et AZURE_CLIENT_SECRET (service principal).")
+    return DataLakeServiceClient(url, credential=credential).get_file_system_client(CONTAINER)
 
 
 def derniere_semaine(fs):
