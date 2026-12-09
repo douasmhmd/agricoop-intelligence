@@ -233,7 +233,13 @@ services:
       KC_PROVISIONER_SECRET: ${KC_PROVISIONER_SECRET:?set KC_PROVISIONER_SECRET in the env file}
       # ANALYTICS_DATABASE_URL comes from docker-compose.analytics.yml once restore-seed.sh has
       # loaded the gold layer; until then the back-office analytics pages answer "unavailable".
-      # Power BI stays in demo mode (POWERBI_* unset).
+      # Power BI Embedded: all five in the env file, or none (blank = demo mode). After a change:
+      # `docker compose ... up -d api` (docs/powerbi-embedding.md).
+      POWERBI_TENANT_ID: ${POWERBI_TENANT_ID:-}
+      POWERBI_CLIENT_ID: ${POWERBI_CLIENT_ID:-}
+      POWERBI_CLIENT_SECRET: ${POWERBI_CLIENT_SECRET:-}
+      POWERBI_WORKSPACE_ID: ${POWERBI_WORKSPACE_ID:-}
+      POWERBI_REPORTS: ${POWERBI_REPORTS:-}
     healthcheck: &node-health
       test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3000/health/ready']
       interval: 10s
