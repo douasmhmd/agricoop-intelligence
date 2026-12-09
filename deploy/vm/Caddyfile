@@ -1,0 +1,36 @@
+# Reverse proxy, the only public service (80/443). Certificates: Let's Encrypt, automatic
+# (HTTP-01 on port 80). With DOMAIN=<ip-with-dashes>.sslip.io no DNS setup is needed.
+# For a local test, DOMAIN=agricoop.localhost: Caddy then uses its own local CA.
+#
+# No access log (Caddy's default): client IP addresses are never written (Law 09-08).
+# Caddy sets X-Forwarded-For / -Proto / -Host itself and ignores the ones clients send.
+
+(common) {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
+
+# Storefront
+shop.{$DOMAIN} {
+	import common
+	reverse_proxy web:8080
+}
+
+# Back office
+app.{$DOMAIN} {
+	import common
+	reverse_proxy backoffice:8080
+}
+
+# Keycloak (sign-in pages, OIDC endpoints). The admin console and the admin REST API are not
+# public: use an SSH tunnel to 127.0.0.1:8080 on the VM. The API reaches the admin REST API on
+# the internal network (http://keycloak:8080), not through here.
+auth.{$DOMAIN} {
+	import common
+	@admin path /admin /admin/*
+	respond @admin 404
+	reverse_proxy keycloak:8080
+}
